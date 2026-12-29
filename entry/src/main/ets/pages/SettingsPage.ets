@@ -106,6 +106,7 @@ struct SettingsPage {
 
   @State customMaterialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
 
+  private backgroundRequestId: number = 0;
   private storageService: StorageService = StorageService.getInstance();
   private playerService: PlayerService = PlayerService.getInstance();
 
@@ -133,6 +134,7 @@ struct SettingsPage {
       const photoViewPicker = new picker.PhotoViewPicker();
       const result = await photoViewPicker.select(photoSelectOptions);
       if (result.photoUris.length > 0) {
+        this.backgroundRequestId++;
         AppStorage.setOrCreate<string>('bgImage', result.photoUris[0]);
         await this.storageService.setBgImage(result.photoUris[0]);
         promptAction.showToast({ message: '背景图片已更换', duration: 1500 });
@@ -144,6 +146,7 @@ struct SettingsPage {
   }
 
   async clearBgImage() {
+    this.backgroundRequestId++;
     AppStorage.setOrCreate<string>('bgImage', '');
     await this.storageService.setBgImage('');
     promptAction.showToast({ message: '已恢复默认背景', duration: 1500 });
@@ -159,28 +162,56 @@ struct SettingsPage {
    * 先把 rawfile 复制到应用私有目录，再把 file:// 路径写入 AppStorage 和 Preferences。
    * 内置背景默认至少 35% 遮罩，保证文字可读。
    */
-  async applyBuiltInBackground(bg: BuiltInBackground) {
+  async applyBuiltInBackground(bg: BuiltInBackground): Promise<void> {
+    const requestId: number = ++this.backgroundRequestId;
     try {
       const context = getContext(this) as common.UIAbilityContext;
       const data: Uint8Array = await context.resourceManager.getRawFileContent(bg.rawFile);
       const dir: string = context.filesDir + '/backgrounds';
-      if (!fs.accessSync(dir)) {
-        fs.mkdirSync(dir);
+      if (!(await fs.access(dir))) {
+        try {
+          await fs.mkdir(dir);
+        } catch (err) {
+          // 首次连续选择时，另一个请求可能已经创建了目录。
+          if (!(await fs.access(dir))) {
+            throw new Error('Failed to create background directory: ' + String(err));
+          }
+        }
+      }
+      if (requestId !== this.backgroundRequestId) {
+        return;
       }
       const fileName: string = bg.rawFile.substring(bg.rawFile.lastIndexOf('/') + 1);
       const path: string = dir + '/' + fileName;
-      const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, data.buffer);
-      fs.closeSync(file);
+      const file: fs.File = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        await fs.write(file.fd, data.buffer);
+      } finally {
+        try {
+          await fs.close(file);
+        } catch (closeError) {
+          console.error('Failed to close background file:', closeError);
+        }
+      }
+      // 写入期间用户可能已切换背景或恢复默认。
+      if (requestId !== this.backgroundRequestId) {
+        return;
+      }
       const uri: string = 'file://' + path;
       AppStorage.setOrCreate<string>('bgImage', uri);
       await this.storageService.setBgImage(uri);
+      if (requestId !== this.backgroundRequestId) {
+        return;
+      }
       // 内置背景默认至少 35% 遮罩，避免主界面文字压在彩色图上不好读
       if (this.bgOpacity < 0.35) {
         await this.setBgOpacity(0.35);
       }
       promptAction.showToast({ message: '背景已应用', duration: 1500 });
     } catch (e) {
+      if (requestId !== this.backgroundRequestId) {
+        return;
+      }
       console.error('Apply built-in background error:', e);
       promptAction.showToast({ message: '背景设置失败，请重试', duration: 2000 });
     }

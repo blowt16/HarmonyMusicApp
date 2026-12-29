@@ -4,7 +4,6 @@ import { wantAgent, common } from '@kit.AbilityKit';
 import type { WantAgent } from '@ohos.wantAgent';
 import http from '@ohos.net.http';
 import image from '@ohos.multimedia.image';
-import fs from '@ohos.file.fs';
 import { Song, PlayerState } from '../models/MusicModel';
 
 const TAG: string = 'AudioSessionService';
@@ -224,8 +223,7 @@ export class AudioSessionService {
   /**
    * 下载封面并转换成 PixelMap，供 AVSession 元数据使用。
    *
-   * 流程：去掉缩略图参数 → HTTP 下载二进制 → 写临时文件 →
-   * ImageSource 解码成 PixelMap → 删除临时文件 → 更新内存缓存。
+   * 流程：去掉缩略图参数 → HTTP 下载二进制 → 在内存中解码成 PixelMap → 更新缓存。
    * 任何一步失败都返回 null，通知栏只是没有封面，不影响播放。
    */
   private async fetchCoverPixelMap(coverUrl: string): Promise<image.PixelMap | null> {
@@ -242,7 +240,6 @@ export class AudioSessionService {
 
     // 去掉 ?param= 缩略图参数，使用原图
     const originalUrl: string = coverUrl.split('?')[0];
-    const tempPath: string = (this.context?.cacheDir || '') + '/cover_temp.jpg';
 
     try {
       console.info(TAG, 'Downloading cover from:', originalUrl);
@@ -267,21 +264,16 @@ export class AudioSessionService {
       httpRequest.destroy();
       console.info(TAG, 'Cover downloaded, size:', imageData.byteLength);
 
-      // 写入临时文件
-      const file = fs.openSync(tempPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-      fs.writeSync(file.fd, imageData);
-      fs.closeSync(file);
-
-      // 从文件创建 ImageSource（使用 file:// URI）
-      const imageSource: image.ImageSource = image.createImageSource('file://' + tempPath);
-      const pixelMap: image.PixelMap = await imageSource.createPixelMap();
-      imageSource.release();
-
-      // 清理临时文件
+      const imageSource: image.ImageSource = image.createImageSource(imageData);
+      let pixelMap: image.PixelMap;
       try {
-        fs.unlinkSync(tempPath);
-      } catch (e) {
-        // 忽略
+        pixelMap = await imageSource.createPixelMap();
+      } finally {
+        try {
+          await imageSource.release();
+        } catch (err) {
+          console.error(TAG, 'Failed to release cover ImageSource:', JSON.stringify(err));
+        }
       }
 
       // 更新缓存
@@ -295,11 +287,6 @@ export class AudioSessionService {
       return pixelMap;
     } catch (err) {
       console.error(TAG, 'Failed to fetch cover PixelMap:', JSON.stringify(err));
-      try {
-        fs.unlinkSync(tempPath);
-      } catch (e) {
-        // 忽略
-      }
       return null;
     }
   }
